@@ -698,9 +698,436 @@
     var ST = (window.VEIL_STATS || {})[y] || { vs: {} };
     Object.keys(ST.vs).forEach(function (k) { var p = k.split("|"); if (p[1] === lane && p[0] !== e) alt.push({ y: y, e: p[0], lane: lane, r: ST.vs[k] }); });
     alt.sort(function (a, b) { return b.r.games - a.r.games; });
-    return head + '<section class="section tight"><div class="wrap" style="display:flex;flex-direction:column;gap:40px">' + top + body +
-      '<div class="keyrule" style="padding:24px 28px"><span class="k">KEY RULE · 攻略メモ</span><span class="v muted" style="font-size:16px">この対面の具体的な立ち回りは準備中です。</span></div>' +
+    return head + '<section class="section tight"><div class="wrap" style="display:flex;flex-direction:column;gap:40px">' + top +
+      '<div class="block cm-sec"><h2>BATTLE DATA <small>VEILに登録された実戦データ</small><span class="badge cm-src data">VEIL集計</span></h2>' + body + '<p class="muted cm-note">承認された試合だけから数えた結果です。プレイヤーの評価や投稿とは別のものです。</p></div>' +
+      muSections(y, e, lane) +
       '<div class="block"><h2>OTHER RECORDS <small>' + esc(you.name) + " の " + laneLabel(lane) + " でのほかの対面</small></h2>" + (alt.length ? '<div class="side-list">' + alt.map(function (p) { var o = CH[p.e]; return '<a href="' + muHash(p.y, p.e, p.lane) + '">' + portrait(o, true) + '<span class="mincho" style="font-size:17px;flex:1">' + esc(o.name) + '</span><span class="delta mono num" style="color:var(--text)">' + Math.round(p.r.wins / p.r.games * 100) + '%</span><span class="tag dim">' + p.r.games + "試合</span></a>"; }).join("") + "</div>" : '<p class="muted">まだありません。</p>') + "</div></div></section>";
+  }
+
+  /* ---------------- COMMUNITY: 対面評価・攻略投稿・Q&A (db/community.sql) ----------------
+     Four kinds of information stay apart on every page and are labelled as such:
+     実戦データ (VEIL集計, counted from approved matches), VEIL公式 (patch notes, staff articles),
+     コミュニティ (votes, tips, questions and answers by players) and AI要約 (future, always labelled). */
+  var MU_OPT = ["you", "even", "enemy"];
+  var MU_PH = [["overall", "総合"], ["early", "序盤"], ["mid", "中盤"], ["late", "終盤"]];
+  var TIP_TOPIC = { move: "立ち回り", skill: "注意するスキル", timing: "仕掛けるタイミング", item: "対策装備", phase: "序盤・中盤・終盤", other: "その他" };
+  var REPORT_WHY = { spam: "宣伝・スパム", abuse: "暴言・嫌がらせ", wrong: "明らかに誤った情報", other: "その他" };
+  var CM_MISSING = "データベースの準備がまだです(db/community.sql の実行が必要です)。";
+  function cmErr(e) { var m = (e && e.message) || ""; return /mu_board|list_tips|list_questions|question_detail|mu_vote|post_tip|ask_question|staff_reports|my_tips|Could not find the function/.test(m) && !/ログイン|登録が停止/.test(m) ? CM_MISSING : dbErr(e); }
+  function curPatch() { return (CT.patches[0] && CT.patches[0].version) || ""; }
+  /* patch notes released after `since` (a date or timestamp) that change any of `ids` */
+  function adjustedSince(ids, since) {
+    var d = String(since || "").slice(0, 10);
+    return CT.patches.filter(function (p) { return (!d || p.released_on > d) && (p.changes || []).some(function (c) { return ids.indexOf(c.hero) >= 0; }); });
+  }
+  function patchTag(v) { return '<span class="tag dim cm-patch">' + (v ? "PATCH " + esc(v) : "パッチ未登録") + "</span>"; }
+  function muKey(y, e, l) { return y + "|" + e + "|" + l; }
+  function muSideLabel(v, you, en) { return v === "you" ? "自分側(" + esc(you.name) + ")が有利" : v === "enemy" ? "相手側(" + esc(en.name) + ")が有利" : "五分"; }
+  function pctOf(n, t) { return t ? Math.round(n / t * 100) : 0; }
+
+  /* --- the community sections of a matchup page (rendered from S.mu so a re-render keeps what was loaded) --- */
+  function muSections(y, e, lane) {
+    var you = CH[y], en = CH[e], k = muKey(y, e, lane);
+    return '<div class="block cm-sec" id="mu-community"><h2>COMMUNITY <small>コミュニティによる有利・不利評価</small><span class="badge cm-src">コミュニティ評価</span></h2><div id="mu-board">' + muBoardHtml(k, you, en, lane) + "</div></div>" +
+      '<div class="block cm-sec"><h2>PATCH NOTE <small>現行パッチに関する注意事項</small><span class="badge cm-src official">VEIL公式</span></h2><div id="mu-patch">' + muPatchHtml(you, en) + "</div></div>" +
+      '<div class="block cm-sec"><h2>AI SUMMARY <small>AIによるコミュニティ攻略要約</small><span class="badge cm-src ai">AI要約</span></h2><div id="mu-ai">' + muAiHtml(k) + "</div></div>" +
+      '<div class="block cm-sec"><h2>PLAYER TIPS <small>プレイヤーによる攻略投稿</small><span class="badge cm-src">プレイヤー投稿</span></h2><div id="mu-tips">' + muTipsHtml(k, you, en) + "</div></div>" +
+      '<div class="block cm-sec"><h2>Q&amp;A <small>この対面に関連するQ&amp;A</small><span class="badge cm-src">プレイヤー投稿</span></h2><div id="mu-qa">' + muQaHtml(k) + "</div>" +
+        '<div class="cm-actions"><a class="btn ghost" href="#qa-ask-' + y + "-" + e + "-" + lane.toLowerCase() + '">この対面について質問する' + IC.arrow + '</a><a class="linkbtn mono" href="#qa">Q&amp;Aをすべて見る</a></div></div>' +
+      '<div class="block cm-sec" id="mu-post"><h2>POST <small>攻略情報を投稿する</small></h2>' + muTipForm(y, e, lane) + "</div>";
+  }
+  function muBoardHtml(k, you, en, lane) {
+    var M = S.mu && S.mu[k];
+    if (!SB) return '<p class="muted cm-note">データベースにつながると、ここでこの対面を評価できます。</p>';
+    if (!M || (!M.board && !M.err)) return '<p class="muted">読み込み中…</p>';
+    if (M.err) return '<p class="sub-msg bad">' + esc(M.err) + "</p>";
+    var B = M.board, cur = B.current || {}, ov = cur.overall || { total: 0 };
+    var head = '<div class="cm-total"><span class="mono muted">コミュニティ評価</span><b class="serif num">' + (ov.total || 0) + '</b><span class="muted">票</span>' +
+      '<span class="cm-period mono muted">' + (B.period_patch ? "評価期間: PATCH " + esc(B.period_patch) + " から" + (B.period_reason ? "(" + esc(B.period_reason) + ")" : "") : "評価期間: 最初の期間") + "</span></div>";
+    var bars = MU_PH.map(function (ph) {
+      var c = cur[ph[0]]; if (!c || !c.total) return ph[0] === "overall" ? '<p class="muted cm-note">まだ評価がありません。最初の評価をお願いします。</p>' : "";
+      return '<div class="cm-bar-row"><span class="cm-ph mono">' + ph[1] + '</span><div class="cm-bar" role="img" aria-label="' + ph[1] + ": " + MU_OPT.map(function (o) { return muSideLabel(o, you, en) + " " + pctOf(c[o], c.total) + "%"; }).join("、") + '">' +
+        MU_OPT.map(function (o) { var p = pctOf(c[o], c.total); return '<span class="seg ' + o + '" style="flex-grow:' + (c[o] || 0) + '">' + (p >= 12 ? p + "%" : "") + "</span>"; }).join("") + "</div>" +
+        '<span class="cm-n mono muted">' + c.total + "票</span></div>";
+    }).join("");
+    var legend = '<div class="cm-legend">' + MU_OPT.map(function (o) { var c = ov; return '<span><i class="seg ' + o + '"></i>' + muSideLabel(o, you, en) + ' <b class="num">' + pctOf(c[o] || 0, c.total || 0) + '%</b> <span class="muted num">(' + (c[o] || 0) + "票)</span></span>"; }).join("") + "</div>";
+    var note = '<p class="muted cm-note">プレイヤーの評価を集めたもので、多数派の意見が正しいとは限りません。実戦データ(上の勝率)とは別のものです。</p>';
+    var past = (B.past || []).length ? '<details class="cm-past"><summary class="mono">過去パッチの評価 (' + B.past.length + ")</summary>" + B.past.map(function (p) {
+      var c = p.overall || { total: 0 };
+      return '<div class="cm-past-row"><span class="mono">' + (p.patch ? "PATCH " + esc(p.patch) + " 〜" : "最初の評価期間") + "</span><span>" + MU_OPT.map(function (o) { return muSideLabel(o, you, en) + " " + pctOf(c[o], c.total) + "%"; }).join(" / ") + ' <span class="muted num">/ ' + c.total + "票</span></span></div>";
+    }).join("") + "</details>" : "";
+    return head + legend + bars + note + muVoteForm(k, B, you, en) + past + (canManage() ? muResetForm(you, en) : "");
+  }
+  function muVoteForm(k, B, you, en) {
+    if (!AUTH.user) return '<p class="cm-login muted">評価するには <a href="#account">Discordでログイン</a> してください。</p>';
+    S.muDraft = S.muDraft || {};
+    var d = S.muDraft[k] || (S.muDraft[k] = Object.assign({}, B.mine || {}));
+    return '<div class="cm-vote"><p class="cm-vote-h mincho">' + (B.mine ? "あなたの評価(変更できます)" : "あなたはこの対面をどう感じましたか?") + "</p>" + MU_PH.map(function (ph) {
+      return '<div class="cm-vote-row" role="group" aria-label="' + ph[1] + '"><span class="cm-ph mono">' + ph[1] + (ph[0] === "overall" ? "" : ' <small class="muted">任意</small>') + "</span>" + MU_OPT.map(function (o) {
+        return '<button type="button" class="chip" data-action="mu-pick" data-ph="' + ph[0] + '" data-v="' + o + '" aria-pressed="' + (d[ph[0]] === o) + '">' + (o === "you" ? esc(you.name) + "有利" : o === "enemy" ? esc(en.name) + "有利" : "五分") + "</button>";
+      }).join("") + "</div>";
+    }).join("") + '<div class="sub-actions"><button class="chip on-gold" type="button" data-action="mu-send">' + (B.mine ? "評価を変更する" : "評価する") + "</button>" +
+      (B.mine ? '<button class="linkbtn mono" type="button" data-action="mu-unvote">評価を取り消す</button>' : "") + '<span class="sub-msg" id="mu-msg" role="status" aria-live="polite"></span></div>' +
+      '<p class="muted cm-note">1人1票です(評価期間ごと)。あとから何度でも変えられます。<a href="#mu-post">追加の攻略情報があれば教えてください</a></p></div>';
+  }
+  function muResetForm(you, en) {
+    return '<details class="cm-staff"><summary class="mono">評価期間を区切る(運営)</summary><p class="muted cm-note">この2体の対面に影響しそうなバランス調整が入ったときだけ使ってください。今までの票は「過去パッチの評価」として残ります。</p>' +
+      '<div class="sub-actions"><label class="sr" for="mu-reset-scope">区切る範囲</label><select id="mu-reset-scope" class="rv-role"><option value="pair">この対面だけ</option><option value="you">' + esc(you.name) + ' の全対面</option><option value="enemy">' + esc(en.name) + " の全対面</option></select>" +
+      '<label class="sr" for="mu-reset-why">理由</label><input id="mu-reset-why" class="rv-why" maxlength="200" placeholder="例: 1.9.42 で' + esc(en.name) + 'の2が強化"><button class="chip" type="button" data-action="mu-reset">区切る</button><span class="sub-msg" id="mu-reset-msg" role="status"></span></div></details>';
+  }
+  function muPatchHtml(you, en) {
+    if (!SB) return '<p class="muted cm-note">パッチノートはデータベースから読み込みます。</p>';
+    if (!CT.ready) return '<p class="muted">読み込み中…</p>';
+    var p = CT.patches[0];
+    if (!p) return '<p class="muted cm-note">パッチノートはまだ登録されていません。</p>';
+    var ch = (p.changes || []).filter(function (c) { return c.hero === you.id || c.hero === en.id; });
+    return '<p class="cm-note"><span class="mono gold">PATCH ' + esc(p.version) + "</span> <span class=\"muted\">(" + esc(String(p.released_on).replace(/-/g, ".")) + ")</span></p>" +
+      (ch.length ? '<ul class="cm-changes">' + ch.map(function (c) { var k = PK[c.kind] || PK.adjust; return '<li><span class="tag ' + (k[1] === "down" ? "warn" : "dim") + '">' + k[0] + "</span><b>" + esc((CH[c.hero] || {}).name || c.hero) + "</b> " + esc(c.text || "") + "</li>"; }).join("") + "</ul>" +
+        '<p class="muted cm-note">この調整の前の評価や投稿は、内容が変わっている可能性があります。</p>'
+        : '<p class="muted cm-note">現行パッチでは、この2体の調整はありません。</p>') + '<a class="linkbtn mono" href="#patch">パッチノートを見る</a>';
+  }
+  function muAiHtml(k) {
+    var M = S.mu && S.mu[k], ai = M && M.board && M.board.ai;
+    if (ai) return '<div class="cm-ai"><span class="mono gold">AIによるコミュニティ投稿の要約</span><div class="fmt">' + fmtText(ai.body) + '</div><p class="muted cm-note">' + (ai.source_count || 0) + "件の投稿をもとにAIがまとめたものです。AIは攻略の正誤を判定せず、意見の傾向だけを伝えます。" + (ai.patch ? " (PATCH " + esc(ai.patch) + ")" : "") + "</p></div>";
+    return '<div class="cm-ai empty-ai"><span class="tag dim">将来機能</span><p class="muted cm-note">投稿が集まったら、AIがこの対面の攻略投稿とQ&amp;Aの傾向(共通している点・意見が分かれている点)を要約して、ここに表示する予定です。AIはどちらが正しいかを判定しません。</p></div>';
+  }
+  function tipBadges(t) {
+    if (t.state === "invalid") return '<span class="tag dim">投稿者が「現在は無効」としています</span>';
+    var now = curPatch();
+    if (t.confirmed_patch && now && t.confirmed_patch === now) return '<span class="tag">現行パッチで確認済み</span>';
+    var adj = adjustedSince([t.hero, t.enemy], t.confirmed_at || t.created_at);
+    return adj.length ? '<span class="tag warn">この投稿以降に対象ヒーローのバランス調整が行われています(PATCH ' + esc(adj[adj.length - 1].version) + ")</span>" : "";
+  }
+  function postVotes(kind, p) {
+    var mine = p.mine;
+    return '<div class="cm-votes" role="group" aria-label="この投稿の評価">' +
+      [["helpful", "参考になった", p.helpful], ["outdated", "現環境では違う", p.outdated]].map(function (v) {
+        return '<button type="button" class="chip cm-pv ' + v[0] + '" data-action="pv" data-kind="' + kind + '" data-id="' + p.id + '" data-v="' + v[0] + '" aria-pressed="' + (p.my_vote === v[0]) + '"' + (mine || !AUTH.user ? " disabled" : "") + ">" + v[1] + ' <b class="num">' + (v[2] || 0) + "</b></button>";
+      }).join("") + "</div>";
+  }
+  function postTools(kind, p) {
+    var me = p.mine, staff = canManage();
+    return '<div class="cm-tools">' + (me && kind === "tip" ? '<button class="linkbtn mono" type="button" data-action="tip-edit" data-id="' + p.id + '">編集</button>' : "") +
+      (me && kind === "answer" ? '<button class="linkbtn mono" type="button" data-action="ans-edit" data-id="' + p.id + '">編集</button>' : "") +
+      (me || staff ? '<button class="linkbtn mono" type="button" data-action="post-del" data-kind="' + kind + '" data-id="' + p.id + '">' + (me ? "削除" : "削除(運営)") + "</button>" : "") +
+      (!me && AUTH.user ? '<button class="linkbtn mono" type="button" data-action="post-report" data-kind="' + kind + '" data-id="' + p.id + '">通報</button>' : "") + '<span class="sub-msg" role="status" aria-live="polite"></span></div>';
+  }
+  function muTipsHtml(k, you, en) {
+    var M = S.mu && S.mu[k];
+    if (!SB) return '<p class="muted cm-note">データベースにつながると、プレイヤーの攻略投稿が表示されます。</p>';
+    if (!M || (!M.tips && !M.err)) return '<p class="muted">読み込み中…</p>';
+    if (M.err) return "";
+    var T = M.tips || [];
+    if (!T.length) return '<p class="muted cm-note">まだ投稿がありません。' + esc(you.name) + " で " + esc(en.name) + ' と戦ったときのコツを、短くてもいいので<a href="#mu-post">教えてください</a>。</p>';
+    return '<p class="muted cm-note">' + esc(you.name) + " 側のプレイヤーが書いた攻略です。「参考になった」が多い順に並びます。内容はVEILが確かめたものではありません。</p>" +
+      T.map(function (t) {
+        return '<article class="cm-post' + (t.state === "invalid" ? " dim" : "") + '" data-tip="' + t.id + '"><div class="cm-meta"><span class="tag dim">' + esc(TIP_TOPIC[t.topic] || "その他") + "</span>" + patchTag(t.patch) +
+          '<span class="mono muted">' + fbWhen(t.created_at) + (t.edited_at ? " (編集済み)" : "") + "</span><span>" + esc(t.author_name) + (t.is_staff_author ? ' <span class="tag dim me-thin">運営</span>' : "") + "</span></div>" +
+          '<div class="cm-body"><p class="fb-text">' + esc(t.body) + "</p></div>" + tipBadges(t) +
+          '<div class="cm-foot">' + postVotes("tip", t) + postTools("tip", t) + "</div></article>";
+      }).join("");
+  }
+  function muTipForm(y, e, lane) {
+    if (!SB) return '<p class="muted cm-note">データベースにつながると投稿できます。</p>';
+    if (!AUTH.user) return '<p class="cm-login muted">投稿するには <a href="#account">Discordでログイン</a> してください。</p>';
+    S.tipDraft = S.tipDraft || {}; var k = muKey(y, e, lane), d = S.tipDraft[k] || (S.tipDraft[k] = { topic: "move", body: "" });
+    return '<form class="cm-form" data-form="mu-tip" novalidate><p class="muted cm-note">追加の攻略情報があれば教えてください(任意)。長い記事でなくても大丈夫です。1つのコツを1〜2行で書けます。</p>' +
+      '<div class="fgroup" role="group" aria-label="内容の種類">' + Object.keys(TIP_TOPIC).map(function (t) { return '<button type="button" class="chip" data-action="tip-topic" data-t="' + t + '" aria-pressed="' + (d.topic === t) + '">' + TIP_TOPIC[t] + "</button>"; }).join("") + "</div>" +
+      '<label class="sr" for="tip-body">攻略の内容</label><textarea id="tip-body" class="fb-body" rows="3" maxlength="500" placeholder="例: レベル4までは無理に前へ出ず、2を避けてから殴り返すと勝ちやすい">' + esc(d.body) + "</textarea>" +
+      '<div class="fb-foot"><span class="mono muted" id="tip-count">' + d.body.length + ' / 500</span><span class="muted cm-note">' + esc(CH[y].name) + " vs " + esc(CH[e].name) + " · " + laneLabel(lane) + " · " + (curPatch() ? "PATCH " + esc(curPatch()) : "パッチ未登録") + ' と一緒に保存されます</span>' +
+      '<button class="chip on-gold" type="submit">投稿する</button><span id="tip-msg" class="sub-msg" role="status" aria-live="polite"></span></div></form>';
+  }
+  function muQaHtml(k) {
+    var M = S.mu && S.mu[k];
+    if (!SB || !M || M.err) return "";
+    if (!M.qa) return '<p class="muted">読み込み中…</p>';
+    if (!M.qa.length) return '<p class="muted cm-note">この対面についての質問はまだありません。</p>';
+    return '<div class="cm-qlist">' + M.qa.map(qaRow).join("") + "</div>";
+  }
+  function qaRow(q) {
+    var you = CH[q.hero], en = CH[q.enemy];
+    return '<a class="cm-q" href="#qa-' + q.id + '"><span class="cm-q-st ' + (q.solved ? "solved" : "open") + ' mono">' + (q.solved ? "解決済み" : "回答募集中") + '</span><span class="cm-q-main"><b class="mincho">' + esc(q.title) + "</b>" +
+      (q.excerpt ? '<span class="muted">' + esc(q.excerpt) + "</span>" : "") + '<span class="cm-meta">' + (you && en ? '<span class="tag dim">' + esc(you.name) + " vs " + esc(en.name) + (q.lane ? " · " + q.lane : "") + "</span>" : "") + patchTag(q.patch) +
+      '<span class="mono muted">' + fbWhen(q.created_at) + " · " + esc(q.author_name) + '</span></span></span><span class="cm-q-n"><b class="serif num">' + q.answers + '</b><span class="mono muted">回答</span></span></a>';
+  }
+  /* loads (or reloads) what the community sections show, then redraws only those boxes */
+  function loadMu(y, e, lane, only) {
+    if (!SB || !CH[y] || !CH[e]) return;
+    var k = muKey(y, e, lane); S.mu = S.mu || {}; var M = S.mu[k] || (S.mu[k] = {});
+    var you = CH[y], en = CH[e];
+    var jobs = [];
+    if (!only || only === "board") jobs.push(SB.rpc("mu_board", { p_you: y, p_enemy: e, p_lane: lane }).then(function (r) { if (r.error) M.err = cmErr(r.error); else { M.board = r.data || {}; M.err = null; if (S.muDraft) delete S.muDraft[k]; } }));
+    if (!only || only === "tips") jobs.push(SB.rpc("list_tips", { p_you: y, p_enemy: e, p_lane: lane }).then(function (r) { if (!r.error) M.tips = r.data || []; else if (!M.err) M.err = cmErr(r.error); }));
+    if (!only || only === "qa") jobs.push(SB.rpc("list_questions", { p_filter: "new", p_you: y, p_enemy: e, p_lane: lane, lim: 5, off: 0 }).then(function (r) { M.qa = r.error ? [] : r.data || []; }));
+    return Promise.all(jobs).then(function () {
+      if (location.hash !== muHash(y, e, lane)) return;
+      var set = function (id, html) { var el = document.getElementById(id); if (el) el.innerHTML = html; };
+      if (!only || only === "board") { set("mu-board", muBoardHtml(k, you, en, lane)); set("mu-ai", muAiHtml(k)); }
+      if (!only || only === "tips") set("mu-tips", muTipsHtml(k, you, en));
+      if (!only || only === "qa") set("mu-qa", muQaHtml(k));
+    });
+  }
+  function muCur() { var m = (location.hash || "").match(/^#matchup-([a-z]+)-([a-z]+)-([a-z]+)$/); return m ? [m[1], m[2], m[3].toUpperCase()] : null; }
+  function muSend(kind, btn) {
+    var c = muCur(); if (!c) return; var k = muKey(c[0], c[1], c[2]), d = (S.muDraft || {})[k] || {}, msg = document.getElementById("mu-msg");
+    if (kind === "vote" && !d.overall) { msg.className = "sub-msg bad"; msg.textContent = "総合の評価を選んでください"; return; }
+    btn.disabled = true; msg.className = "sub-msg"; msg.textContent = "送信中…";
+    var call = kind === "vote" ? SB.rpc("mu_vote", { p_you: c[0], p_enemy: c[1], p_lane: c[2], p_overall: d.overall, p_early: d.early || null, p_mid: d.mid || null, p_late: d.late || null })
+      : SB.rpc("mu_unvote", { p_you: c[0], p_enemy: c[1], p_lane: c[2] });
+    call.then(function (r) {
+      if (r.error) { btn.disabled = false; msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      loadMu(c[0], c[1], c[2], "board").then(function () { var m2 = document.getElementById("mu-msg"); if (m2) { m2.className = "sub-msg ok"; m2.textContent = kind === "vote" ? "評価しました" : "評価を取り消しました"; } });
+    });
+  }
+  function muReset(btn) {
+    var c = muCur(); if (!c) return; var sc = document.getElementById("mu-reset-scope").value, why = document.getElementById("mu-reset-why").value.trim(), msg = document.getElementById("mu-reset-msg");
+    var hero = sc === "enemy" ? c[1] : c[0], other = sc === "pair" ? c[1] : null;
+    btn.disabled = true;
+    SB.rpc("mu_reset", { p_hero: hero, p_other: other, p_reason: why }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      loadMu(c[0], c[1], c[2], "board");
+    });
+  }
+  function tipSend() {
+    var c = muCur(); if (!c) return; var k = muKey(c[0], c[1], c[2]), d = S.tipDraft[k], msg = document.getElementById("tip-msg"), f = document.querySelector('[data-form="mu-tip"]'), btn = f.querySelector('button[type="submit"]');
+    d.body = document.getElementById("tip-body").value;
+    if (!d.body.trim()) { msg.className = "sub-msg bad"; msg.textContent = "内容を書いてください"; return; }
+    btn.disabled = true; msg.className = "sub-msg"; msg.textContent = "送信中…";
+    SB.rpc("post_tip", { p_you: c[0], p_enemy: c[1], p_lane: c[2], p_topic: d.topic, p_body: d.body.trim() }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      d.body = ""; document.getElementById("tip-body").value = ""; document.getElementById("tip-count").textContent = "0 / 500";
+      msg.className = "sub-msg ok"; msg.textContent = "投稿しました。ありがとうございます。"; loadMu(c[0], c[1], c[2], "tips");
+    });
+  }
+  function postVote(btn) {
+    var kind = btn.getAttribute("data-kind"), id = Number(btn.getAttribute("data-id")), v = btn.getAttribute("data-v"), same = btn.getAttribute("aria-pressed") === "true";
+    btn.disabled = true;
+    SB.rpc("vote_post", { p_kind: kind, p_id: id, p_value: same ? null : v }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { var m = btn.closest("article").querySelector(".cm-tools .sub-msg"); if (m) { m.className = "sub-msg bad"; m.textContent = cmErr(r.error); } return; }
+      if (kind === "tip") { var c = muCur(); if (c) loadMu(c[0], c[1], c[2], "tips"); } else loadQaDetail();
+    });
+  }
+  function tipEdit(btn) {
+    var art = btn.closest("[data-tip]"), id = Number(art.getAttribute("data-tip")), c = muCur(), M = c && S.mu[muKey(c[0], c[1], c[2])];
+    var t = M && (M.tips || []).filter(function (x) { return x.id === id; })[0]; if (!t) return;
+    art.querySelector(".cm-body").innerHTML = '<label class="sr" for="tip-e-' + id + '">内容</label><textarea id="tip-e-' + id + '" class="fb-body" rows="3" maxlength="500">' + esc(t.body) + "</textarea>" +
+      '<div class="sub-actions"><label class="sr" for="tip-et-' + id + '">種類</label><select id="tip-et-' + id + '" class="rv-role">' + Object.keys(TIP_TOPIC).map(function (k) { return '<option value="' + k + '"' + (t.topic === k ? " selected" : "") + ">" + TIP_TOPIC[k] + "</option>"; }).join("") + "</select>" +
+      '<button class="chip on-gold" type="button" data-action="tip-save" data-id="' + id + '">保存する</button><button class="linkbtn mono" type="button" data-action="tip-cancel">やめる</button></div>' +
+      '<p class="muted cm-note">直すと「現行パッチで確認済み」になります。</p>';
+  }
+  function tipSave(btn) {
+    var id = Number(btn.getAttribute("data-id")), c = muCur(), msg = btn.closest("article").querySelector(".cm-tools .sub-msg");
+    btn.disabled = true;
+    SB.rpc("edit_tip", { p_id: id, p_topic: document.getElementById("tip-et-" + id).value, p_body: document.getElementById("tip-e-" + id).value }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      if (c) loadMu(c[0], c[1], c[2], "tips"); else loadRecheck();
+    });
+  }
+  /* 削除 and 通報 ask once more in place before doing anything */
+  function postDel(btn) {
+    if (btn.getAttribute("data-sure") !== "1") { btn.setAttribute("data-sure", "1"); btn.textContent = "本当に削除する"; btn.classList.add("bad"); return; }
+    var kind = btn.getAttribute("data-kind"), id = Number(btn.getAttribute("data-id")), msg = btn.parentNode.querySelector(".sub-msg");
+    btn.disabled = true;
+    SB.rpc("delete_post", { p_kind: kind, p_id: id }).then(function (r) {
+      if (r.error) { btn.disabled = false; msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      if (kind === "question") { go("#qa"); return; }
+      var c = muCur(); if (c) loadMu(c[0], c[1], c[2], "tips"); else if (kind === "tip") loadRecheck(); else loadQaDetail();
+    });
+  }
+  function postReport(btn) {
+    var box = btn.parentNode, kind = btn.getAttribute("data-kind"), id = btn.getAttribute("data-id");
+    if (box.querySelector(".cm-report")) return;
+    var f = document.createElement("div"); f.className = "cm-report";
+    f.innerHTML = '<label class="sr" for="rp-' + kind + id + '">通報の理由</label><select id="rp-' + kind + id + '" class="rv-role">' + Object.keys(REPORT_WHY).map(function (k) { return '<option value="' + k + '">' + REPORT_WHY[k] + "</option>"; }).join("") + "</select>" +
+      '<button class="chip" type="button" data-action="report-send" data-kind="' + kind + '" data-id="' + id + '">通報する</button>';
+    box.appendChild(f);
+  }
+  function reportSend(btn) {
+    var kind = btn.getAttribute("data-kind"), id = Number(btn.getAttribute("data-id")), why = document.getElementById("rp-" + kind + id).value, msg = btn.closest(".cm-tools").querySelector(".sub-msg");
+    btn.disabled = true;
+    SB.rpc("report_post", { p_kind: kind, p_id: id, p_reason: why, p_note: "" }).then(function (r) {
+      if (r.error) { btn.disabled = false; msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      var f = btn.closest(".cm-report"); if (f) f.remove(); msg.className = "sub-msg ok"; msg.textContent = "通報しました。運営が確認します。";
+    });
+  }
+
+  /* --- Q&A pages --- */
+  var QA_F = [["open", "回答募集中"], ["solved", "解決済み"], ["popular", "人気の質問"], ["new", "新着"]];
+  function qaHead(crumb) {
+    return '<section class="phead">' + atmo({ h: 220, seed: 47 }) + '<div class="wrap">' + crumbs([["HOME", "#home"], ["Q&amp;A", "#qa"]].concat(crumb ? [[crumb]] : [])) +
+      '<div class="phead-row"><div style="display:flex;flex-direction:column;gap:14px"><h1 class="rise">Q&amp;A</h1><p class="jp rise d1">プレイヤー同士の質問と回答</p></div></div></div></section>';
+  }
+  function viewQA() {
+    var f = S.qaF || "new";
+    return qaHead() + '<section class="section tight"><div class="wrap cm-wrap"><p class="muted cm-note">MLBBについて質問し、ほかのプレイヤーが答えるページです。回答はプレイヤーの意見で、VEILが正しさを確かめたものではありません。</p>' +
+      '<div class="cm-qa-top"><div class="fgroup" role="group" aria-label="並べ方">' + QA_F.map(function (x) { return '<button type="button" class="chip" data-action="qa-f" data-f="' + x[0] + '" aria-pressed="' + (f === x[0]) + '">' + x[1] + "</button>"; }).join("") + "</div>" +
+      '<a class="btn primary" href="#qa-ask">質問する' + IC.arrow + "</a></div>" +
+      '<div id="qa-list"><p class="muted">読み込み中…</p></div><button class="chip" type="button" data-action="qa-more" id="qa-more" hidden style="margin-top:16px">もっと見る</button></div></section>';
+  }
+  function loadQaList(more) {
+    var box = document.getElementById("qa-list"); if (!box) return;
+    if (!SB) { box.innerHTML = '<p class="muted cm-note">データベースにつながると、ここに質問が並びます。</p>'; return; }
+    S.qaRows = more ? S.qaRows || [] : [];
+    SB.rpc("list_questions", { p_filter: S.qaF || "new", lim: 30, off: S.qaRows.length }).then(function (r) {
+      if (!document.getElementById("qa-list")) return;
+      if (r.error) { box.innerHTML = '<p class="sub-msg bad">' + esc(cmErr(r.error)) + "</p>"; return; }
+      S.qaRows = S.qaRows.concat(r.data || []);
+      box.innerHTML = S.qaRows.length ? '<div class="cm-qlist">' + S.qaRows.map(qaRow).join("") + "</div>" : '<p class="muted cm-note">' + ((S.qaF || "new") === "solved" ? "解決済みの質問はまだありません。" : "まだ質問がありません。最初の質問をどうぞ。") + "</p>";
+      document.getElementById("qa-more").hidden = (r.data || []).length < 30;
+    });
+  }
+  function viewQaAsk(y, e, lane) {
+    var g = acctGate(), mu = y && e && CH[y] && CH[e] && ROLE[lane];
+    if (g) return qaHead("質問する") + '<section class="section tight"><div class="wrap">' + g + "</div></section>";
+    S.qaAsk = S.qaAsk || { title: "", body: "" };
+    return qaHead("質問する") + '<section class="section tight"><div class="wrap cm-wrap"><form class="cm-form" data-form="qa-ask" novalidate>' +
+      (mu ? '<p class="cm-note">この質問には <span class="tag">' + esc(CH[y].name) + " vs " + esc(CH[e].name) + " · " + laneLabel(lane) + "</span> と " + (curPatch() ? '<span class="tag dim">PATCH ' + esc(curPatch()) + "</span>" : "今のパッチ") + ' が自動で付きます。<a href="' + muHash(y, e, lane) + '">対面のページへ戻る</a></p>'
+        : '<p class="muted cm-note">特定の対面について聞きたいときは、対面のページの「この対面について質問する」から始めると、ヒーローとレーンが自動で付きます。</p>') +
+      '<input type="hidden" id="qa-mu" value="' + (mu ? y + "|" + e + "|" + lane : "") + '">' +
+      '<label class="mono muted fb-label" for="qa-title">質問(タイトル)</label><input id="qa-title" class="fb-body" maxlength="80" placeholder="例: マイヤでモスコブ相手の序盤に勝てません" value="' + esc(S.qaAsk.title) + '">' +
+      '<label class="mono muted fb-label" for="qa-body" style="margin-top:18px">くわしく(任意)</label><textarea id="qa-body" class="fb-body" rows="6" maxlength="2000" placeholder="どんな場面で困っているか、試したことなど">' + esc(S.qaAsk.body) + "</textarea>" +
+      '<div class="fb-foot"><span class="mono muted">1日5件まで</span><button class="chip on-gold" type="submit">質問する</button><span id="qa-msg" class="sub-msg" role="status" aria-live="polite"></span></div></form></div></section>';
+  }
+  function qaAskSend() {
+    var msg = document.getElementById("qa-msg"), t = document.getElementById("qa-title").value.trim(), b = document.getElementById("qa-body").value.trim(), mu = document.getElementById("qa-mu").value.split("|");
+    if (t.length < 4) { msg.className = "sub-msg bad"; msg.textContent = "タイトルを4文字以上で書いてください"; return; }
+    var btn = document.querySelector('[data-form="qa-ask"] button[type="submit"]'); btn.disabled = true; msg.className = "sub-msg"; msg.textContent = "送信中…";
+    SB.rpc("ask_question", { p_title: t, p_body: b, p_you: mu[0] || null, p_enemy: mu[1] || null, p_lane: mu[2] || null }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      S.qaAsk = null; if (mu[0] && S.mu) { var M = S.mu[muKey(mu[0], mu[1], mu[2])]; if (M) M.qa = null; }
+      go("#qa-" + r.data);
+    });
+  }
+  function viewQaDetail(id) {
+    S.qaId = id;
+    return qaHead("質問 No." + id) + '<section class="section tight"><div class="wrap cm-wrap" id="qa-detail"><p class="muted">読み込み中…</p></div></section>';
+  }
+  function loadQaDetail() {
+    var box = document.getElementById("qa-detail"), id = S.qaId; if (!box || !id) return;
+    if (!SB) { box.innerHTML = '<p class="muted cm-note">データベースにつながると表示されます。</p>'; return; }
+    SB.rpc("question_detail", { p_qid: id }).then(function (r) {
+      if (!document.getElementById("qa-detail") || S.qaId !== id) return;
+      if (r.error) { box.innerHTML = '<p class="sub-msg bad">' + esc(cmErr(r.error)) + "</p>"; return; }
+      if (!r.data) { box.innerHTML = '<div class="empty"><span class="tag dim">NOT FOUND</span><h3>この質問は見つかりません</h3><p class="muted" style="font-size:14px">削除されたか、非表示になった可能性があります。</p><a class="btn ghost" href="#qa">Q&amp;Aの一覧へ</a></div>'; return; }
+      S.qaData = r.data; box.innerHTML = qaDetailHtml(r.data);
+    });
+  }
+  function qaDetailHtml(D2) {
+    var q = D2.question, A = D2.answers || [], you = CH[q.hero], en = CH[q.enemy], adj = you && en ? adjustedSince([q.hero, q.enemy], q.created_at) : [];
+    var head = '<article class="cm-question"><div class="cm-meta"><span class="cm-q-st ' + (q.best_answer ? "solved" : "open") + ' mono">' + (q.best_answer ? "解決済み" : "回答募集中") + "</span>" +
+      (you && en ? '<a class="tag" href="' + muHash(q.hero, q.enemy, q.lane) + '">' + esc(you.name) + " vs " + esc(en.name) + " · " + laneLabel(q.lane) + "</a>" : "") + patchTag(q.patch) +
+      '<span class="mono muted">' + fbWhen(q.created_at) + (q.edited_at ? " (編集済み)" : "") + " · " + esc(q.author_name) + "</span></div>" +
+      '<h2 class="mincho cm-qt" id="qa-qt">' + esc(q.title) + "</h2>" + (q.body ? '<p class="fb-text" id="qa-qb">' + esc(q.body) + "</p>" : "") +
+      (adj.length ? '<span class="tag warn">この質問のあとに、対象ヒーローのバランス調整が行われています(PATCH ' + esc(adj[adj.length - 1].version) + ")</span>" : "") +
+      '<div class="cm-tools">' + (q.mine ? '<button class="linkbtn mono" type="button" data-action="q-edit">編集</button>' : "") + (q.mine || canManage() ? '<button class="linkbtn mono" type="button" data-action="post-del" data-kind="question" data-id="' + q.id + '">' + (q.mine ? "削除" : "削除(運営)") + "</button>" : "") +
+      (!q.mine && AUTH.user ? '<button class="linkbtn mono" type="button" data-action="post-report" data-kind="question" data-id="' + q.id + '">通報</button>' : "") + '<span class="sub-msg" role="status" aria-live="polite"></span></div></article>';
+    var ai = D2.ai ? '<div class="cm-ai"><span class="mono gold">AIによるコミュニティ投稿の要約</span><div class="fmt">' + fmtText(D2.ai.body) + '</div><p class="muted cm-note">回答をもとにAIがまとめたものです。正しさは判定していません。</p></div>' : "";
+    var list = '<h3 class="cm-h3">回答 <span class="num">' + A.length + "</span>件</h3>" + (A.length ? A.map(function (a) {
+      var best = q.best_answer === a.id;
+      return '<article class="cm-post' + (best ? " best" : "") + '" data-ans="' + a.id + '"><div class="cm-meta">' + (best ? '<span class="badge">ベストアンサー</span>' : "") + patchTag(a.patch) + '<span class="mono muted">' + fbWhen(a.created_at) + (a.edited_at ? " (編集済み)" : "") + "</span><span>" + esc(a.author_name) + "</span></div>" +
+        '<div class="cm-body"><p class="fb-text">' + esc(a.body) + "</p></div>" +
+        '<div class="cm-foot">' + postVotes("answer", a) + (q.mine && !a.mine ? (best ? '<button class="linkbtn mono" type="button" data-action="qa-best" data-id="">ベストアンサーを取り消す</button>' : '<button class="chip" type="button" data-action="qa-best" data-id="' + a.id + '">ベストアンサーに選ぶ</button>') : "") + postTools("answer", a) + "</div></article>";
+    }).join("") : '<p class="muted cm-note">まだ回答がありません。</p>');
+    var form = !AUTH.user ? '<p class="cm-login muted">回答するには <a href="#account">Discordでログイン</a> してください。</p>' : q.mine ? '<p class="muted cm-note">自分の質問には回答できません。補足は質問の「編集」で書き足せます。</p>' :
+      '<form class="cm-form" data-form="qa-answer" novalidate><label class="mono muted fb-label" for="qa-ans">回答する</label><textarea id="qa-ans" class="fb-body" rows="4" maxlength="2000" placeholder="自分の経験や考えを書いてください">' + esc(S.qaAnsDraft || "") + "</textarea>" +
+      '<div class="fb-foot"><span class="mono muted">' + (curPatch() ? "PATCH " + esc(curPatch()) + " と一緒に保存されます" : "") + '</span><button class="chip on-gold" type="submit">回答する</button><span id="qa-ans-msg" class="sub-msg" role="status" aria-live="polite"></span></div></form>';
+    return head + ai + list + form + '<p style="margin-top:32px"><a class="linkbtn mono" href="#qa">Q&amp;Aの一覧へ戻る</a></p>';
+  }
+  function qaAnswerSend() {
+    var msg = document.getElementById("qa-ans-msg"), b = document.getElementById("qa-ans").value.trim(), btn = document.querySelector('[data-form="qa-answer"] button[type="submit"]');
+    if (!b) { msg.className = "sub-msg bad"; msg.textContent = "回答を書いてください"; return; }
+    btn.disabled = true; msg.className = "sub-msg"; msg.textContent = "送信中…";
+    SB.rpc("answer_question", { p_qid: S.qaId, p_body: b }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      S.qaAnsDraft = ""; loadQaDetail();
+    });
+  }
+  function qaBest(btn) {
+    var aid = btn.getAttribute("data-id"); btn.disabled = true;
+    SB.rpc("pick_best", { p_qid: S.qaId, p_aid: aid ? Number(aid) : null }).then(function (r) { btn.disabled = false; if (r.error) { alert(cmErr(r.error)); return; } loadQaDetail(); });
+  }
+  function qaEditOpen() {
+    var q = S.qaData && S.qaData.question; if (!q) return; var art = document.querySelector(".cm-question");
+    art.insertAdjacentHTML("beforeend", '<div class="cm-form" id="q-edit-box"><label class="mono muted fb-label" for="q-et">タイトル</label><input id="q-et" class="fb-body" maxlength="80" value="' + esc(q.title) + '">' +
+      '<label class="mono muted fb-label" for="q-eb" style="margin-top:12px">くわしく</label><textarea id="q-eb" class="fb-body" rows="5" maxlength="2000">' + esc(q.body) + "</textarea>" +
+      '<div class="sub-actions"><button class="chip on-gold" type="button" data-action="q-save">保存する</button><button class="linkbtn mono" type="button" data-action="q-cancel">やめる</button><span class="sub-msg" id="q-edit-msg"></span></div></div>');
+  }
+  function qaEditSave(btn) {
+    var msg = document.getElementById("q-edit-msg"); btn.disabled = true;
+    SB.rpc("edit_question", { p_id: S.qaId, p_title: document.getElementById("q-et").value, p_body: document.getElementById("q-eb").value }).then(function (r) {
+      btn.disabled = false; if (r.error) { msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; } loadQaDetail();
+    });
+  }
+  function ansEditOpen(btn) {
+    var art = btn.closest("[data-ans]"), id = Number(art.getAttribute("data-ans")), a = ((S.qaData || {}).answers || []).filter(function (x) { return x.id === id; })[0]; if (!a) return;
+    art.querySelector(".cm-body").innerHTML = '<label class="sr" for="ans-e-' + id + '">回答</label><textarea id="ans-e-' + id + '" class="fb-body" rows="4" maxlength="2000">' + esc(a.body) + "</textarea>" +
+      '<div class="sub-actions"><button class="chip on-gold" type="button" data-action="ans-save" data-id="' + id + '">保存する</button><button class="linkbtn mono" type="button" data-action="q-cancel">やめる</button></div>';
+  }
+  function ansEditSave(btn) {
+    var id = Number(btn.getAttribute("data-id")); btn.disabled = true;
+    SB.rpc("edit_answer", { p_id: id, p_body: document.getElementById("ans-e-" + id).value }).then(function (r) { btn.disabled = false; if (r.error) { alert(cmErr(r.error)); return; } loadQaDetail(); });
+  }
+
+  /* --- My Page: tips whose heroes were adjusted after they were written or last checked (パッチ変更後の再確認) --- */
+  function loadRecheck() {
+    if (!SB || !AUTH.user) return;
+    var view = document.getElementById("view"), first = view && view.querySelector(".section .wrap"); if (!first) return;
+    var box = document.getElementById("me-recheck");
+    if (!box) { first.insertAdjacentHTML("afterbegin", '<div id="me-recheck"></div>'); box = document.getElementById("me-recheck"); }
+    SB.rpc("my_tips").then(function (r) {
+      if (r.error || !document.getElementById("me-recheck")) return;
+      if (!CT.ready) { setTimeout(loadRecheck, 800); return; }
+      var now = curPatch(), due = (r.data || []).filter(function (t) { return t.state !== "invalid" && !(t.confirmed_patch && t.confirmed_patch === now) && adjustedSince([t.hero, t.enemy], t.confirmed_at || t.created_at).length; });
+      S.recheck = due;
+      box.innerHTML = due.length ? '<div class="cm-recheck"><span class="mono gold">RE-CHECK · 攻略の再確認</span><p class="mincho">あなたの攻略情報に関連するヒーローが調整されました。現在もこの攻略は有効ですか?</p>' + due.map(function (t) {
+        var y = CH[t.hero], e = CH[t.enemy], adj = adjustedSince([t.hero, t.enemy], t.confirmed_at || t.created_at);
+        return '<article class="cm-post" data-tip="' + t.id + '"><div class="cm-meta"><a class="tag" href="' + muHash(t.hero, t.enemy, t.lane) + '">' + esc(y ? y.name : t.hero) + " vs " + esc(e ? e.name : t.enemy) + " · " + t.lane + "</a>" + patchTag(t.patch) +
+          '<span class="tag warn">調整: PATCH ' + esc(adj[adj.length - 1].version) + '</span></div><div class="cm-body"><p class="fb-text">' + esc(t.body) + "</p></div>" +
+          '<div class="sub-actions"><button class="chip on-gold" type="button" data-action="tip-confirm" data-id="' + t.id + '" data-s="valid">今も有効</button><button class="chip" type="button" data-action="tip-edit-me" data-id="' + t.id + '">修正する</button><button class="chip" type="button" data-action="tip-confirm" data-id="' + t.id + '" data-s="invalid">現在は無効</button><span class="sub-msg" role="status"></span></div></article>';
+      }).join("") + "</div>" : "";
+    });
+  }
+  function tipConfirm(btn) {
+    var id = Number(btn.getAttribute("data-id")), msg = btn.parentNode.querySelector(".sub-msg"); btn.disabled = true;
+    SB.rpc("confirm_tip", { p_id: id, p_state: btn.getAttribute("data-s") }).then(function (r) {
+      if (r.error) { btn.disabled = false; msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; } loadRecheck();
+    });
+  }
+  function tipEditMe(btn) {
+    var art = btn.closest("[data-tip]"), id = Number(art.getAttribute("data-tip")), t = (S.recheck || []).filter(function (x) { return x.id === id; })[0]; if (!t) return;
+    art.querySelector(".cm-body").innerHTML = '<label class="sr" for="tip-e-' + id + '">内容</label><textarea id="tip-e-' + id + '" class="fb-body" rows="3" maxlength="500">' + esc(t.body) + "</textarea>" +
+      '<div class="sub-actions"><label class="sr" for="tip-et-' + id + '">種類</label><select id="tip-et-' + id + '" class="rv-role">' + Object.keys(TIP_TOPIC).map(function (k) { return '<option value="' + k + '"' + (t.topic === k ? " selected" : "") + ">" + TIP_TOPIC[k] + "</option>"; }).join("") + "</select>" +
+      '<button class="chip on-gold" type="button" data-action="tip-save" data-id="' + id + '">保存する</button></div><div class="cm-tools"><span class="sub-msg" role="status"></span></div>';
+  }
+
+  /* --- staff: reports tab on the review page --- */
+  function loadStaffReports() {
+    var box = document.getElementById("rv-reports"); if (!box || !SB) return;
+    SB.rpc("staff_reports", { p_status: S.rpF || "open", lim: 100 }).then(function (r) {
+      if (!document.getElementById("rv-reports")) return;
+      if (r.error) { box.innerHTML = '<p class="sub-msg bad">' + esc(cmErr(r.error)) + "</p>"; return; }
+      var rows = r.data || [], bd = document.getElementById("rv-rp-badge");
+      if (bd) { var n = rows.length ? Number(rows[0].open_count) : (S.rpF || "open") === "open" ? 0 : null; if (n != null) { bd.hidden = !n; bd.textContent = n >= 100 ? "99+" : n; } }
+      var KJ = { tip: "攻略投稿", question: "質問", answer: "回答" }, SJ = { open: "未対応", dismissed: "問題なし", hidden: "非表示にした" };
+      box.innerHTML = rows.length ? rows.map(function (x) {
+        return '<article class="fb-item" data-rp="' + x.id + '"><div class="fb-meta"><span class="tag warn">' + esc(REPORT_WHY[x.reason] || x.reason) + '</span><span class="tag dim">' + (KJ[x.kind] || x.kind) + '</span><span class="mono muted">' + fbWhen(x.at) + "</span>" +
+          "<span>通報: " + esc(x.reporter_name) + (x.reports > 1 ? ' <b class="num">(' + x.reports + "件)</b>" : "") + "</span><span>投稿: " + esc(x.author_name) + '</span><a class="mono" href="' + esc(/^#[a-z0-9-]{1,90}$/.test(x.link || "") ? x.link : "#qa") + '">投稿を見る</a>' + (x.status !== "open" ? '<span class="tag">' + SJ[x.status] + "</span>" : "") + "</div>" +
+          '<p class="fb-text">' + esc(x.body) + '</p><div class="sub-actions">' + (x.status === "open" ? '<button class="chip on-gold" type="button" data-action="rp-act" data-a="hide">非表示にする</button><button class="chip" type="button" data-action="rp-act" data-a="dismiss">問題なし</button>' : '<button class="chip" type="button" data-action="rp-act" data-a="open">未対応に戻す</button>') + '<span class="sub-msg" role="status"></span></div></article>';
+      }).join("") : '<p class="muted" style="font-size:14px">' + ((S.rpF || "open") === "open" ? "未対応の通報はありません。" : "まだありません。") + "</p>";
+    });
+  }
+  function rpAct(btn) {
+    var id = Number(btn.closest("[data-rp]").getAttribute("data-rp")), msg = btn.parentNode.querySelector(".sub-msg"); btn.disabled = true;
+    SB.rpc("resolve_report", { p_id: id, p_action: btn.getAttribute("data-a") }).then(function (r) {
+      if (r.error) { btn.disabled = false; msg.className = "sub-msg bad"; msg.textContent = cmErr(r.error); return; }
+      loadStaffReports(); S.logBefore = null; loadLog(true);
+    });
   }
 
   /* ---------------- LORE ---------------- */
@@ -1046,7 +1473,8 @@
       CT.tiers = {}; (x[1].data || []).forEach(function (r) { CT.tiers[r.hero + "|" + r.lane] = r; });
       CT.patches = x[2].data || []; CT.ready = true;
       var h = (location.hash || "").replace(/^#/, "");
-      if (/^champion-/.test(h) || h === "patch" || /^item-/.test(h) || h === "equipment" || h === "emblem" || h === "spells") softRender();
+      if (/^champion-/.test(h) || h === "patch" || /^item-/.test(h) || h === "equipment" || h === "emblem" || h === "spells" || /^matchup-/.test(h)) softRender();
+      if (/^qa-\d/.test(h) && S.qaData) { var qb = document.getElementById("qa-detail"); if (qb) qb.innerHTML = qaDetailHtml(S.qaData); }
     }).catch(function () { CT.missing = true; CT.ready = true; });
   }
   /* plain text → paragraphs; lines starting with ・ or - become a list */
@@ -1287,7 +1715,7 @@
     return page(0);
   }
   var NO_SOFT = { submit: 1, review: 1, account: 1, feedback: 1 };
-  function softRender() { var h = (location.hash || "").replace(/^#/, "") || "home"; if (!NO_SOFT[h]) render(true); }
+  function softRender() { var h = (location.hash || "").replace(/^#/, "") || "home"; if (!NO_SOFT[h] && !/^qa/.test(h)) render(true); }
   function dbStats() {
     if (!SB) return;
     SB.from("stats_summary").select("matches,first_on,last_on,ranks,recent_n,refreshed_at").limit(1).then(function (r) {
@@ -1856,13 +2284,14 @@
     var tabs = [["rv-t-pending", "承認待ち", "PENDING"], ["rv-t-approved", "承認済み", "APPROVED"]];
     if (canManage()) tabs.push(["rv-t-members", "メンバー", "MEMBERS"]);
     tabs.push(["rv-t-feedback", "ご意見", "FEEDBACK"]);
+    tabs.push(["rv-t-reports", "通報", "REPORTS"]);
     tabs.push(["rv-t-log", "作業の記録", "LOG"]);
     if (canManage()) tabs.push(["rv-t-season", "シーズン", "SEASON"]);
     var cur = tabs.some(function (x) { return x[0] === S.rvtab; }) ? S.rvtab : "rv-t-pending";
     var P = function (id) { return 'role="tabpanel" id="' + id + '" aria-labelledby="tab-' + id + '"' + (id === cur ? "" : " hidden"); };
     return acctHead("REVIEW", "承認と運営の作業", "REVIEW") +
       '<section class="section tight" style="padding-top:0"><nav class="dtabs" aria-label="運営の作業"><div class="wrap" role="tablist" aria-label="運営の作業">' +
-      tabs.map(function (x) { var on = cur === x[0]; return '<button type="button" class="dtab dtab2" role="tab" id="tab-' + x[0] + '" aria-controls="' + x[0] + '" aria-selected="' + on + '" tabindex="' + (on ? 0 : -1) + '" data-action="tab" data-target="' + x[0] + '"><span class="mono">' + x[2] + "</span>" + x[1] + (x[0] === "rv-t-pending" ? '<b class="rv-badge num" id="rv-badge" hidden></b>' : x[0] === "rv-t-feedback" ? '<b class="rv-badge num" id="rv-fb-badge" hidden></b>' : "") + "</button>"; }).join("") + "</div></nav>" +
+      tabs.map(function (x) { var on = cur === x[0]; return '<button type="button" class="dtab dtab2" role="tab" id="tab-' + x[0] + '" aria-controls="' + x[0] + '" aria-selected="' + on + '" tabindex="' + (on ? 0 : -1) + '" data-action="tab" data-target="' + x[0] + '"><span class="mono">' + x[2] + "</span>" + x[1] + (x[0] === "rv-t-pending" ? '<b class="rv-badge num" id="rv-badge" hidden></b>' : x[0] === "rv-t-feedback" ? '<b class="rv-badge num" id="rv-fb-badge" hidden></b>' : x[0] === "rv-t-reports" ? '<b class="rv-badge num" id="rv-rp-badge" hidden></b>' : "") + "</button>"; }).join("") + "</div></nav>" +
       '<div class="wrap" style="padding-top:40px">' +
       "<div " + P("rv-t-pending") + ">" + '<p class="muted" style="font-size:13px;margin-bottom:16px">内容が正しければ承認してください。承認した試合は15分ほどで集計に入ります。<br><span class="tag warn rv-flag">要確認</span> が付いた試合は、運営・管理者の <b>2人</b> が同じ判断をしたときに決まります(登録した本人は投票できません)。管理者は1人で確定することもできます。</p>' +
         '<div class="rv-bulk" id="rv-bulk" hidden><label class="rv-check"><input type="checkbox" id="rv-all"> すべて選ぶ</label><span id="rv-count" class="mono muted">0件を選択中</span>' +
@@ -1876,6 +2305,9 @@
       "<div " + P("rv-t-feedback") + ">" + '<p class="muted" style="font-size:14px;margin-bottom:16px">サイトの「ご意見・ご要望」から届いたものです。対応したら「対応済みにする」を押してください。返事を書くと、送った人のページに表示されます(任意)。</p>' +
         '<div class="fgroup" role="group" aria-label="状態で絞り込む">' + [["open", "未対応"], ["done", "対応済み"], ["all", "すべて"]].map(function (o) { return '<button type="button" class="chip" data-action="rv-fbf" data-f="' + o[0] + '" aria-pressed="' + ((S.fbF || "open") === o[0]) + '">' + o[1] + "</button>"; }).join("") + "</div>" +
         '<div id="rv-fb" class="fb-staff"><p class="muted">読み込み中…</p></div></div>' +
+      "<div " + P("rv-t-reports") + ">" + '<p class="muted" style="font-size:14px;margin-bottom:16px">攻略投稿・質問・回答への通報です。「非表示にする」と、その投稿はサイトに出なくなります(消えずに残るので「未対応に戻す」で戻せます)。</p>' +
+        '<div class="fgroup" role="group" aria-label="状態で絞り込む">' + [["open", "未対応"], ["hidden", "非表示にした"], ["dismissed", "問題なし"], ["all", "すべて"]].map(function (o) { return '<button type="button" class="chip" data-action="rv-rpf" data-f="' + o[0] + '" aria-pressed="' + ((S.rpF || "open") === o[0]) + '">' + o[1] + "</button>"; }).join("") + "</div>" +
+        '<div id="rv-reports" class="fb-staff"><p class="muted">読み込み中…</p></div></div>' +
       "<div " + P("rv-t-log") + ">" + '<p class="muted" style="font-size:13px;margin-bottom:16px">運営・管理者がしたことの記録です(1年分)。修正したものは「変更点」を開くと前後が見られます。</p>' +
         '<div class="fgroup" role="group" aria-label="記録の種類">' + LOG_KINDS.map(function (k) { return '<button type="button" class="chip" data-action="rv-logf" data-k="' + k[0] + '" aria-pressed="' + ((S.logKind || "all") === k[0]) + '">' + k[1] + "</button>"; }).join("") + "</div>" +
         '<div id="rv-log" class="rv-log"><p class="muted">読み込み中…</p></div><button class="chip" type="button" data-action="rv-log-more" id="rv-log-more" hidden style="margin-top:16px">もっと見る</button></div>' +
@@ -1885,7 +2317,7 @@
   }
   var FLAG_JP = { dup: "同じ試合がもうある", kda: "KDAが極端", short: "5分未満の試合", old: "60日以上前の試合", burst: "1時間に20件超の登録" };
   var LOG_KINDS = [["all", "すべて", null], ["review", "承認・却下・投票", ["approve", "reject", "vote_ok", "vote_ng"]], ["fix", "修正・取り消し", ["edit", "unapprove"]],
-    ["member", "メンバー", ["role", "ban", "unban", "exclude", "include"]], ["content", "シーズン・記事", ["season", "hero_note", "tier", "patch_add", "patch_edit", "patch_delete", "gear_text"]], ["feedback", "ご意見", ["feedback_done", "feedback_open"]]];
+    ["member", "メンバー", ["role", "ban", "unban", "exclude", "include"]], ["content", "シーズン・記事", ["season", "hero_note", "tier", "patch_add", "patch_edit", "patch_delete", "gear_text"]], ["feedback", "ご意見", ["feedback_done", "feedback_open"]], ["community", "コミュニティ", ["mu_reset", "post_delete", "report_hide", "report_dismiss", "report_open"]]];
   function flagTags(f) { return (f || []).map(function (k) { return '<span class="tag warn rv-flag">要確認 · ' + esc(FLAG_JP[k] || k) + "</span>"; }).join(""); }
   function voteLine(m) {
     if (!m.flags || !m.flags.length) return "";
@@ -1906,7 +2338,7 @@
   }
   function loadReview() {
     loadSeason(function (v) { var rs = document.getElementById("rv-season"); if (rs && !rs.value) rs.value = v; });
-    loadPending(); loadApproved(); loadMembers(); loadStaffFeedback(); S.logBefore = null; loadLog(true);
+    loadPending(); loadApproved(); loadMembers(); loadStaffFeedback(); loadStaffReports(); S.logBefore = null; loadLog(true);
   }
   function loadPending() {
     var box = document.getElementById("rv-list"); if (!box || !SB) return;
@@ -2172,6 +2604,9 @@
         more = '<details class="rv-diff"><summary>変更点</summary><div class="rv-note-diff"><p class="was">' + (esc(d.before || "") || "(元の文)") + "</p><p>" + (esc(d.after || "") || "(元の文)") + "</p></div></details>";
         break;
       case "feedback_done": txt = (who || "退会した人") + " のご意見(" + esc(FB_JP[d.kind] || d.kind || "") + ")を対応済みに" + (d.reply ? ' <span class="muted">— 返事: ' + esc(d.reply) + "</span>" : ""); break;
+      case "mu_reset": txt = "対面評価の期間を区切った: " + esc((CH[d.hero] || {}).name || d.hero || "") + (d.other ? " vs " + esc((CH[d.other] || {}).name || d.other) : " の全対面") + ' <span class="muted">— ' + esc(d.reason || "") + (d.patch ? " (PATCH " + esc(d.patch) + ")" : "") + "</span>"; break;
+      case "post_delete": txt = (who || "退会した人") + " の" + ({ tip: "攻略投稿", question: "質問", answer: "回答" }[d.kind] || "投稿") + "を削除(No." + esc(String(d.id || "")) + ")"; break;
+      case "report_hide": case "report_dismiss": case "report_open": txt = "通報を処理: " + ({ report_hide: "非表示にした", report_dismiss: "問題なし", report_open: "未対応に戻した" }[e.action]) + ' <span class="muted">(' + ({ tip: "攻略投稿", question: "質問", answer: "回答" }[d.kind] || "") + " No." + esc(String(d.id || "")) + ")</span>"; break;
       case "feedback_open": txt = (who || "退会した人") + " のご意見(" + esc(FB_JP[d.kind] || d.kind || "") + ")を未対応に戻した"; break;
       default: txt = esc(e.action);
     }
@@ -2502,15 +2937,15 @@
 
 
   /* ---------------- layout ---------------- */
-  var NAV = [["home", "HOME"], ["me", "MY PAGE"], ["champions", "CHAMPIONS"], ["equipment", "EQUIPMENT"], ["matchup", "MATCHUP LAB"], ["patch", "PATCH &amp; META"], ["lore", "LORE ARCHIVE"]];
+  var NAV = [["home", "HOME"], ["me", "MY PAGE"], ["champions", "CHAMPIONS"], ["equipment", "EQUIPMENT"], ["matchup", "MATCHUP LAB"], ["qa", "Q&amp;A"], ["patch", "PATCH &amp; META"], ["lore", "LORE ARCHIVE"]];
   /* phones: the main pages sit in a bar at the bottom of the screen; the rest are under メニュー */
   function tabBar(cur) {
     var T = [["home", "HOME", IC.home], ["champions", "ヒーロー", IC.heroes], ["matchup", "対面", IC.versus], ["me", "マイページ", IC.me]];
-    var inMore = ["equipment", "patch", "lore", "roulette", "account", "feedback"].indexOf(cur) >= 0;
+    var inMore = ["equipment", "patch", "lore", "roulette", "account", "feedback", "qa"].indexOf(cur) >= 0;
     return '<nav class="tabbar" aria-label="メインメニュー">' + T.map(function (x) { return '<a href="#' + x[0] + '"' + (cur === x[0] ? ' aria-current="page"' : "") + ">" + x[2] + "<span>" + x[1] + "</span></a>"; }).join("") +
       '<button type="button" data-action="more"' + (inMore ? ' class="on"' : "") + ' aria-expanded="false" aria-controls="more-sheet">' + IC.menu + "<span>メニュー</span></button></nav>" +
       '<div class="more-sheet" id="more-sheet" hidden><div class="more-back" data-action="more-close"></div><div class="more-panel" role="dialog" aria-label="ほかのページ">' +
-      [["equipment", "EQUIPMENT", "装備・エンブレム・スペル"], ["patch", "PATCH & META", "パッチとTier List"], ["lore", "LORE ARCHIVE", "世界観"], ["roulette", "ROULETTE", "ヒーロールーレット"], ["feedback", "FEEDBACK", "ご意見・ご要望"]].map(function (x) {
+      [["qa", "Q&amp;A", "プレイヤー同士の質問と回答"], ["equipment", "EQUIPMENT", "装備・エンブレム・スペル"], ["patch", "PATCH & META", "パッチとTier List"], ["lore", "LORE ARCHIVE", "世界観"], ["roulette", "ROULETTE", "ヒーロールーレット"], ["feedback", "FEEDBACK", "ご意見・ご要望"]].map(function (x) {
         return '<a href="#' + x[0] + '"' + (cur === x[0] ? ' aria-current="page"' : "") + '><span class="mono gold">' + x[1] + '</span><span class="mincho">' + x[2] + "</span>" + IC.arrow + "</a>"; }).join("") +
       '<button type="button" class="more-search" data-action="open-search">' + IC.search + "<span>サイト内を検索</span></button></div></div>";
   }
@@ -2545,7 +2980,7 @@
   function footer() {
     return '<footer class="site-footer"><div class="wrap top"><div style="display:flex;flex-direction:column;gap:16px"><a class="logo" href="#home">' + LOGO + "<span>VEIL</span></a>" +
       '<p class="disclaimer">本サイトはMoontonとは無関係の非公式ファンサイトです。Mobile Legends: Bang Bang、ヒーロー名、アートワーク等の権利はMoontonに帰属します。勝率などの数値は、VEILに登録されて承認された試合記録から集計しています。</p></div>' +
-      '<div class="cols"><div class="col"><span class="mono gold">DATABASE</span><a href="#me">マイページ</a><a href="#champions">キャラクター図鑑</a><a href="#roulette">ヒーロールーレット</a><a href="#equipment">装備一覧</a><a href="#matchup">対面攻略</a><a href="#patch">パッチ・メタ</a></div><div class="col"><span class="mono gold">ARCHIVE</span><a href="#lore">世界観</a><a href="#home">HOME</a></div><div class="col"><span class="mono gold">CONTACT</span><a href="#feedback">ご意見・ご要望</a></div></div></div>' +
+      '<div class="cols"><div class="col"><span class="mono gold">DATABASE</span><a href="#me">マイページ</a><a href="#champions">キャラクター図鑑</a><a href="#roulette">ヒーロールーレット</a><a href="#equipment">装備一覧</a><a href="#matchup">対面攻略</a><a href="#qa">Q&amp;A</a><a href="#patch">パッチ・メタ</a></div><div class="col"><span class="mono gold">ARCHIVE</span><a href="#lore">世界観</a><a href="#home">HOME</a></div><div class="col"><span class="mono gold">CONTACT</span><a href="#feedback">ご意見・ご要望</a></div></div></div>' +
       '<div class="wrap bottom"><span class="mono muted">EVERY BATTLE LEAVES A TRACE.</span><span class="mono muted"><button class="fx-toggle mono" type="button" data-action="fx-toggle">' + (fxPref() === "off" ? "演出: オフ(オンにする)" : fxPref() === "lite" ? "演出: 軽量(元に戻す)" : "演出: オン(オフにする)") + "</button> · VEIL · PROTOTYPE v0.2</span></div></footer>";
   }
 
@@ -2556,7 +2991,7 @@
     if (h === "home") return { nav: "home", html: viewHome() };
     if (h === "champions") return { nav: "champions", html: viewChampions() };
     if (h === "roulette") return { nav: "roulette", html: viewRoulette() };
-    if (h === "me") return { nav: "me", html: viewMe(), title: "MY PAGE — VEIL" };
+    if (h === "me") return { nav: "me", html: viewMe(), title: "MY PAGE — VEIL", load: function () { loadRecheck(); } };
     if (h === "account") return { nav: "account", html: viewAccount(), title: "ACCOUNT — VEIL" };
     if (h === "submit") return { nav: "account", html: viewSubmit(), title: "SUBMIT — VEIL", after: loadMySubs };
     if (h === "review") return { nav: "account", html: viewReview(), title: "REVIEW — VEIL", after: loadReview };
@@ -2567,7 +3002,13 @@
     if (h === "spells") return { nav: "equipment", html: viewSpells(), title: "SPELLS — VEIL" };
     if ((m = h.match(/^item-([a-z]+)$/))) return { nav: "equipment", html: viewItem(m[1]) };
     if (h === "matchup") return { nav: "matchup", html: viewLab() };
-    if ((m = h.match(/^matchup-([a-z]+)-([a-z]+)-([a-z]+)$/))) return { nav: "matchup", html: viewMatchup(m[1], m[2], m[3].toUpperCase()) };
+    if ((m = h.match(/^matchup-([a-z]+)-([a-z]+)-([a-z]+)$/))) {
+      var my = m[1], me2 = m[2], ml = m[3].toUpperCase();
+      return { nav: "matchup", html: viewMatchup(my, me2, ml), load: function (soft) { var c = S.mu && S.mu[muKey(my, me2, ml)]; if (!(soft && c && c.board)) loadMu(my, me2, ml); } };
+    }
+    if (h === "qa") return { nav: "qa", html: viewQA(), title: "Q&A — VEIL", load: function () { loadQaList(); } };
+    if ((m = h.match(/^qa-ask(?:-([a-z]+)-([a-z]+)-([a-z]+))?$/))) return { nav: "qa", html: viewQaAsk(m[1], m[2], m[3] && m[3].toUpperCase()), title: "質問する — VEIL" };
+    if ((m = h.match(/^qa-(\d{1,12})$/))) return { nav: "qa", html: viewQaDetail(Number(m[1])), title: "Q&A — VEIL", load: function () { loadQaDetail(); } };
     if (h === "lore") return { nav: "lore", html: viewLore() };
     if ((m = h.match(/^lore-([a-z-]+)$/))) return { nav: "lore", html: viewLore(m[1]), focus: "ev-" + m[1] };
     if (h === "patch") return { nav: "patch", html: viewPatch() };
@@ -2578,6 +3019,7 @@
     var r = route();
     app.innerHTML = header(r.nav) + '<main id="view" tabindex="-1">' + r.html + "</main>" + footer() + tabBar(r.nav);   /* the bar sits outside the header: its blur would pin it to the header */
     if (r.after && dbOn() && AUTH.user) setTimeout(r.after, 0);
+    if (r.load && dbOn()) setTimeout(function () { r.load(keepScroll); }, 0);   /* public reads: run for everyone, logged in or not */
     if (dbOn()) routeHeroes().forEach(ensureHero);
     fillAds();
     mountCharts(keepScroll);
@@ -2639,6 +3081,35 @@
     if (act === "rv-logf") { S.logKind = t.getAttribute("data-k"); document.querySelectorAll('[data-action="rv-logf"]').forEach(function (b) { b.setAttribute("aria-pressed", String(b === t)); }); loadLog(true); return; }
     if (act === "rv-log-more") { loadLog(false); return; }
     if (act === "lane-swap") { laneSwapTap(t); return; }
+    if (act === "mu-pick") {
+      var mc = muCur(); if (!mc) return; var mk = muKey(mc[0], mc[1], mc[2]), ph = t.getAttribute("data-ph"), mv = t.getAttribute("data-v"); S.muDraft = S.muDraft || {}; var dr = S.muDraft[mk] = S.muDraft[mk] || {};
+      dr[ph] = dr[ph] === mv && ph !== "overall" ? null : mv;
+      t.parentNode.querySelectorAll('[data-action="mu-pick"]').forEach(function (b) { b.setAttribute("aria-pressed", String(dr[ph] === b.getAttribute("data-v"))); }); return;
+    }
+    if (act === "mu-send") { muSend("vote", t); return; }
+    if (act === "mu-unvote") { muSend("unvote", t); return; }
+    if (act === "mu-reset") { muReset(t); return; }
+    if (act === "tip-topic") { var tc = muCur(); if (!tc) return; S.tipDraft[muKey(tc[0], tc[1], tc[2])].topic = t.getAttribute("data-t"); t.parentNode.querySelectorAll("button").forEach(function (b) { b.setAttribute("aria-pressed", String(b === t)); }); return; }
+    if (act === "pv") { postVote(t); return; }
+    if (act === "tip-edit") { tipEdit(t); return; }
+    if (act === "tip-save") { tipSave(t); return; }
+    if (act === "tip-cancel") { var cc = muCur(); if (cc) loadMu(cc[0], cc[1], cc[2], "tips"); return; }
+    if (act === "post-del") { postDel(t); return; }
+    if (act === "post-report") { postReport(t); return; }
+    if (act === "report-send") { reportSend(t); return; }
+    if (act === "qa-f") { S.qaF = t.getAttribute("data-f"); document.querySelectorAll('[data-action="qa-f"]').forEach(function (b) { b.setAttribute("aria-pressed", String(b === t)); }); loadQaList(); return; }
+    if (act === "qa-more") { loadQaList(true); return; }
+    if (act === "qa-best") { qaBest(t); return; }
+    if (act === "q-edit") { if (!document.getElementById("q-edit-box")) qaEditOpen(); return; }
+    if (act === "q-save") { qaEditSave(t); return; }
+    if (act === "q-cancel") { loadQaDetail(); return; }
+    if (act === "ans-edit") { ansEditOpen(t); return; }
+    if (act === "ans-save") { ansEditSave(t); return; }
+    if (act === "tip-confirm") { tipConfirm(t); return; }
+    if (act === "tip-edit-me") { tipEditMe(t); return; }
+    if (act === "rp-act") { rpAct(t); return; }
+    if (act === "rv-rpf") { S.rpF = t.getAttribute("data-f"); document.querySelectorAll('[data-action="rv-rpf"]').forEach(function (b) { b.setAttribute("aria-pressed", String(b === t)); }); loadStaffReports(); return; }
+
     if (act === "fb-set") { fbSet(t); return; }
     if (act === "rv-fbf") { S.fbF = t.getAttribute("data-f"); document.querySelectorAll('[data-action="rv-fbf"]').forEach(function (b) { b.setAttribute("aria-pressed", String(b === t)); }); loadStaffFeedback(); return; }
     if (act === "mem-save") { memSave(t); return; }
@@ -2744,6 +3215,9 @@
     else if (act === "close-search") { closeSearch(); }
   });
   document.addEventListener("input", function (ev) {
+    if (ev.target.id === "tip-body") { var ic = muCur(); if (ic) S.tipDraft[muKey(ic[0], ic[1], ic[2])].body = ev.target.value; var tcn = document.getElementById("tip-count"); if (tcn) tcn.textContent = ev.target.value.length + " / 500"; return; }
+    if (ev.target.id === "qa-title" || ev.target.id === "qa-body") { S.qaAsk = S.qaAsk || {}; S.qaAsk[ev.target.id === "qa-title" ? "title" : "body"] = ev.target.value; return; }
+    if (ev.target.id === "qa-ans") { S.qaAnsDraft = ev.target.value; return; }
     if (ev.target.id === "fb-body") { S.fbDraft = ev.target.value; var fc = document.getElementById("fb-count"); if (fc) fc.textContent = ev.target.value.length + " / 2000"; return; }
     var t = ev.target;
     if (t.getAttribute("data-input") === "cf-q") { S.cf.q = t.value; document.getElementById("champ-grid").innerHTML = champGrid(); }
@@ -2779,6 +3253,9 @@
     var f = ev.target.getAttribute("data-form"); if (!f) return;
     ev.preventDefault();
     if (f === "fb") { sendFeedback(); return; }
+    if (f === "mu-tip") { tipSend(); return; }
+    if (f === "qa-ask") { qaAskSend(); return; }
+    if (f === "qa-answer") { qaAnswerSend(); return; }
     if (f === "rv-search") { S.rvQ = document.getElementById("rv-q").value.trim(); loadApproved(); return; }
     if (f === "patch") { patchSave(ev.target); return; }
     var p = f === "quick" ? "q-" : "l-";
@@ -2798,6 +3275,7 @@
       else if (id === "rv-t-members") loadMembers();
       else if (id === "rv-t-log") loadLog(true);
       else if (id === "rv-t-feedback") loadStaffFeedback();
+      else if (id === "rv-t-reports") loadStaffReports();
       else if (id === "rv-t-season") loadSeason(function (v) { var rs = document.getElementById("rv-season"); if (rs && document.activeElement !== rs) rs.value = v; });
     }, 250);
   }
